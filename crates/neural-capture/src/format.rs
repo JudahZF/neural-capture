@@ -51,8 +51,8 @@ pub enum FormatError {
         expected: usize,
         found: usize,
     },
-    #[error("layer sizes {0:?} do not form a network from one value to one value")]
-    Shape(Vec<usize>),
+    #[error("layers (inputs, outputs) {0:?} do not chain from one value to one value")]
+    Shape(Vec<(usize, usize)>),
     #[error("{0} is not finite")]
     NonFinite(&'static str),
 }
@@ -96,6 +96,10 @@ impl Capture {
             .chain(self.layers.iter().map(|l| l.outputs))
     }
 
+    fn shape_error(&self) -> FormatError {
+        FormatError::Shape(self.layers.iter().map(|l| (l.inputs, l.outputs)).collect())
+    }
+
     /// Check that the layers chain from one input to one output with nonzero
     /// widths, that every tensor has its size, and that every value is finite.
     /// Filter lengths are not restricted; stock requires 512 and 2048.
@@ -106,13 +110,13 @@ impl Capture {
             && self.layers.iter().all(|l| l.inputs > 0 && l.outputs > 0)
             && self.layers.windows(2).all(|w| w[0].outputs == w[1].inputs);
         if !shape_ok {
-            return Err(FormatError::Shape(self.layer_sizes().collect()));
+            return Err(self.shape_error());
         }
         for layer in &self.layers {
             let expected = layer
                 .inputs
                 .checked_mul(layer.outputs)
-                .ok_or_else(|| FormatError::Shape(self.layer_sizes().collect()))?;
+                .ok_or_else(|| self.shape_error())?;
             check_len("weights", expected, layer.weights.len())?;
             check_len("biases", layer.outputs, layer.biases.len())?;
             check_finite(

@@ -35,6 +35,8 @@ pub enum ProcessorError {
     SampleRate(f32),
     #[error("high-pass frequency {frequency} Hz with bandwidth {bandwidth} is out of range")]
     HighPass { frequency: f32, bandwidth: f32 },
+    #[error("the pre-filter energy is not finite, so it cannot be normalized")]
+    PreFilterEnergy,
 }
 
 /// The stock activation: a soft clip, `x (1 - |x| / 4)` on `[-2, 2]`, ±1 outside.
@@ -105,7 +107,8 @@ impl Fir {
     }
 }
 
-/// Stock biquad high-pass in transposed direct form II. Bandwidth is `1 / Q`.
+/// Stock biquad high-pass in transposed direct form II. The bandwidth equals `1 / Q`
+/// (derived from the coefficient formula; tetrad calls it a multiplier).
 struct HighPass {
     b: [f32; 3],
     a: [f32; 2],
@@ -139,7 +142,7 @@ impl HighPass {
         }
         Ok(Self {
             b: [d, -2.0 * d, d],
-            a: [2.0 * d * (g2 - 1.0), d * (g2 + 1.0 - v)],
+            a: [2.0 * d * (g2 - 1.0), d * (g2 + (1.0 - v))],
             state: [0.0; 2],
         })
     }
@@ -298,6 +301,9 @@ impl Processor {
         let high_pass = || HighPass::new(capture.high_pass_frequency, capture.high_pass_bandwidth);
         let energy: f32 = capture.pre_filter.iter().map(|t| t * t).sum();
         let scale = 1.0 / (energy.sqrt() + NORMALIZE_EPSILON);
+        if !energy.is_finite() || !scale.is_finite() || scale == 0.0 {
+            return Err(ProcessorError::PreFilterEnergy);
+        }
         Ok(Self {
             input_high_pass: high_pass()?,
             pre_filter: Fir::new(
@@ -314,6 +320,8 @@ impl Processor {
         })
     }
 
+    /// Process one sample. The input must be finite: a NaN or infinity stays in the
+    /// filter and network state and makes every later output NaN.
     pub fn tick(&mut self, x: f32) -> f32 {
         let x = self.pre_filter.tick(self.input_high_pass.tick(x));
         let (even, odd) = self.resampler.up(x);

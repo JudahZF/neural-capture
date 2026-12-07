@@ -2,7 +2,7 @@
 
 Docs and a Rust library to parse and run Quad Cortex V1 neural captures on a computer.
 
-> Status: the format comes from the protobuf schema in the stock firmware, checked against 431 real captures. The signal chain follows the DSP math recovered in [tetrad](https://github.com/JudahZF/tetrad), with this crate's own resampling filter. One check exists, against an amp recording from a capture session. There the render matches the level, but its polarity is inverted, and after a sign flip its ESR is 0.20. Accuracy against the QC itself is not measured. See [`docs/model.md`](docs/model.md).
+> Status: the format comes from the protobuf schema in the stock firmware, checked against 431 real captures. The signal chain follows the DSP math recovered in [tetrad](https://github.com/JudahZF/tetrad), with this crate's own resampling filter. One check exists, against an amp recording from a capture session. There the render matches the level, but its polarity is inverted, and after alignment, a sign flip and a gain fit, its ESR is 0.20. Accuracy against the QC itself is not measured. See [`docs/model.md`](docs/model.md).
 
 ## Layout
 

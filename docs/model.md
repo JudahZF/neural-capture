@@ -14,8 +14,8 @@ Stage order is from tetrad `pipeline.rs` (`process_block_inner`, and the doc com
 
 | Stage | What it does | Source |
 | --- | --- | --- |
-| High-pass | Biquad, transposed direct form II. `g = tan(π f / 48000)`, `d = 1 / (g² + (1 + g·bw))`, `b = [d, −2d, d]`, `a1 = 2d(g² − 1)`, `a2 = d(g² + 1 − g·bw)`. Off below 1 Hz. The same filter runs at the input and the output. | tetrad `filters.rs`, `filters/processing.rs`, `pipeline.rs` `new` |
-| Pre FIR | 512 taps, `taps[0]` on the newest sample, scaled by `1 / (√Σt² + 1e-6)`. All 431 captures already have unit energy (Σt² is 0.9999998 to 1.0000002), so the scaling changes nothing for them. | tetrad `filters.rs` `normalize_v1_prefilter_reference` |
+| High-pass | Biquad, transposed direct form II. `g = tan(π f / 48000)`, `d = 1 / (g² + (1 + g·bw))`, `b = [d, −2d, d]`, `a1 = 2d(g² − 1)`, `a2 = d(g² + (1 − g·bw))`. Off below 1 Hz. The same filter runs at the input and the output. | tetrad `filters.rs`, `filters/processing.rs`, `pipeline.rs` `new` |
+| Pre FIR | 512 taps, `taps[0]` on the newest sample, scaled by `1 / (√Σt² + 1e-6)`. All 431 captures start near unit energy (Σt² is 0.9999998 to 1.0000002), so the scale is 0.9999986 to 0.9999996: a change of about one part per million. | tetrad `filters.rs` `normalize_v1_prefilter_reference` |
 | Resampling | ×2 up before the network and ×2 down after it, both with one symmetric 32-tap filter (16 stored coefficients). Decimation keeps the even 96 kHz sample. | tetrad `resampling.rs` |
 | Network | `α·x` into dense layers. Each neuron sums `w₀x₀ + b`, then the other products. Every neuron, including the output, applies ADAA of `clip(x) = c(1 − |c|/4)`, `c = clamp(x, ±2)`. If the step is ≤ 1e-4, ADAA uses `clip` of the midpoint. | tetrad `reference.rs`, `network.rs` |
 | Network state | Each neuron's ADAA history starts at its zero-input pre-activation. The zero-input pass uses plain `clip`. | tetrad `network.rs` `NeuralCore::new` |
@@ -30,9 +30,9 @@ Stage order is from tetrad `pipeline.rs` (`process_block_inner`, and the doc com
 | Gains α and β | This crate uses the stored values directly, as tetrad's mathematical reference does. Stock rebuilds both through log/exp controls. tetrad states that bit equality is not proved (`network.rs`, `SerializedMathematicalGainsCore`). |
 | Weight order | Output-major, as tetrad `v1.rs` reads it. The private RE notes behind tetrad mark the serialized slot mapping as inferred, not confirmed. For a 1-2-2-1 network this affects only the middle 2×2 layer. |
 | Arithmetic | Host `f32` with Rust division. Stock uses SHARC arithmetic, and `RECIPS` with Newton refinement for the ADAA quotient. tetrad marks this as unverified (`reference.rs`, `AdaaClip::process`). |
-| User controls | The stock path also has an input gain, three tone filters and an output gain. This crate leaves them out. The settings at which they leave the signal unchanged are not verified. |
+| User controls | The stock path also has an input gain, three tone filters and an output gain. This crate leaves them out. In tetrad's recovered laws, a normalized value of 0.5 gives unity gain for the gains (`reference.rs` `gain_target`) and the tones (`tones.rs`). Which values the device sends by default is not verified. |
 | Sample rate | Only 48 kHz. The stock high-pass and resampler are fixed at 48 kHz. |
-| Lengths | This crate accepts any filter lengths and any network from 1 to 1 value. tetrad's stock converter requires 512 and 2048 taps and supports 1-2-2-1 only. All captures seen use these. |
+| Lengths | This crate accepts any filter lengths and any network from 1 to 1 value. In tetrad, the runtime record parser requires 512 and 2048 taps (`v1.rs` `parse_prefix`), and the neural core requires 1-2-2-1 (`v1.rs` `network_parameters`). All captures seen use these. |
 
 ## Check against a capture session
 
@@ -48,17 +48,17 @@ Method: render each stimulus through `Tubes` with `nc render`, then run `nc comp
 | --- | --- | --- | --- | --- | --- |
 | `input.bin` through `Tubes` | −7 | −0.907 | 3.84 | −0.883 | **0.201** |
 | `refine.bin` through `Tubes` | −7 | −0.862 | 3.70 | −0.869 | **0.255** |
-| `input.bin` itself (baseline) | +248 | +0.361 | 3.15 | +0.186 | 0.882 |
+| `input.bin` itself (baseline) | +248 | +0.359 | 3.15 | +0.186 | 0.882 |
 
 A negative lag means the render is late.
 
 What this shows:
 
-- **Level:** the RMS levels match (training: render 0.0228, recording 0.0225; refiner: 0.0584 and 0.0588). This supports α, β and the baseline. It says nothing about the pre-FIR scaling, which changes nothing for this capture.
+- **Level:** the RMS levels match (training: render 0.0228, recording 0.0225; refiner: 0.0584 and 0.0588). This supports the level of the whole chain, including α and β. The pre-FIR scaling changes this capture by about one part per million, so the test says nothing about it.
 - **Shape:** after a sign flip and a gain fit, the render accounts for about 80% of the recording's energy. A copy of the stimulus accounts for about 12%.
 - **Post-FIR direction:** with the post taps reversed, ESR at best gain rises from 0.201 to 0.529.
 - **Polarity is inverted against this recording.** The render correlates at −0.907, and the best positive peak is +0.469 at lag +148. The recovered parts of the stock math have no sign flip. The stock resampling table and the user controls are not recovered or not modelled, so they are not ruled out. The cause may also be in the recording path or the trainer. This crate does not add a flip. **Open question.**
-- **Delay:** the render is about 7 samples late. The resampler pair adds 15.5 samples. Each ADAA layer adds about half a sample at its own rate. Without resampling, the render is 7 samples early. Because the stock filter is also symmetric with 32 taps, the stock pair adds the same 15.5 samples, so the 7-sample offset does not come from the resampler table. **Open question.**
+- **Delay:** the render is about 7 samples late. Without resampling, it is 7 samples early. The resampler pair has a group delay of 15.5 samples, and any symmetric 32-tap filter, including the stock one, has the same group delay. For small signals, each ADAA layer adds about half a sample at its own rate. The table still shapes the response, so it can move the correlation peak: in a scratch run, a 4.8 kHz cutoff in place of 24 kHz moved it from −7 to −8. The cause of the offset is not known. **Open question.**
 - **Weak evidence for the network details.** With `tanh` in place of the clip, ESR at best gain is 0.204. Without ADAA it is 0.199, against 0.201 with it. This test cannot tell these apart. The recovered DSP code is the source for them, not this test.
 
 The variant runs used a scratch copy of the crate, not shipped code.

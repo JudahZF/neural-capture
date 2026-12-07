@@ -17,7 +17,7 @@ message Capture {
   repeated uint32 layer_sizes = 9;           // [1, 2, 2, 1]
   repeated layerWeightsAndBiases weights_and_biases = 10;
   float high_pass_frequency = 11;            // Hz; below 1 Hz the filter is off
-  float high_pass_bandwidth = 12;            // 1 / Q
+  float high_pass_bandwidth = 12;            // equals 1 / Q (derived from the filter formula)
 }
 
 message layerWeightsAndBiases {

@@ -29,7 +29,7 @@ Names and types are from the descriptor. It says `syntax: "proto3"`; a comment i
 | 9 | `layer_sizes` | repeated uint32 | `[1, 2, 2, 1]` in all | Layer widths, `number_of_layers + 1` values |
 | 10 | `weights_and_biases` | repeated message | 3 layers | See below |
 | 11 | `high_pass_frequency` | float | absent (0) in 428; `20.0` in 3 | High-pass corner in Hz; below 1 Hz the filter is off (tetrad) |
-| 12 | `high_pass_bandwidth` | float | `2.0` in all | High-pass bandwidth, `1 / Q` (tetrad) |
+| 12 | `high_pass_bandwidth` | float | `2.0` in all | High-pass bandwidth (tetrad). It equals `1 / Q`, derived from the coefficient formula. |
 
 The 3 captures with a 20 Hz high-pass are downloaded `VX100` captures.
 

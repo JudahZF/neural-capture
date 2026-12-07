@@ -145,33 +145,40 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
-/// Pick the lag with the largest absolute correlation over the first 10 s, then
-/// report the error-to-signal ratio as is and with the least-squares gain, which
-/// also absorbs a polarity flip. The correlation is normalized by each file's
-/// energy in the whole window, so lags with a short overlap score low.
+/// Pick the lag with the largest absolute correlation over the first 10 s of each
+/// file, then report the error-to-signal ratio over the whole overlap, as is and
+/// with the least-squares gain, which also absorbs a polarity flip. The correlation
+/// is normalized by each file's energy in its 10 s window, so it stays in [-1, 1]
+/// and lags with a short overlap score low.
 fn compare(reference: &Path, estimate: &Path, max_lag: usize) -> Result<()> {
     let (reference, _) = read_wav(reference)?;
     let (estimate, _) = read_wav(estimate)?;
-    let window = 10 * SAMPLE_RATE as usize;
-    let head = |x: &[f32]| dot(&x[..x.len().min(window)], &x[..x.len().min(window)]);
-    let norm = (head(&reference) * head(&estimate)).sqrt();
     ensure!(
-        norm.is_finite() && norm > 0.0,
-        "a file is silent or not finite in its first 10 s"
+        reference.iter().chain(&estimate).all(|x| x.is_finite()),
+        "a file has non-finite samples"
     );
+    let window = 10 * SAMPLE_RATE as usize;
+    let (r_head, e_head) = (
+        &reference[..reference.len().min(window)],
+        &estimate[..estimate.len().min(window)],
+    );
+    let norm = (dot(r_head, r_head) * dot(e_head, e_head)).sqrt();
+    ensure!(norm > 0.0, "a file is silent in its first 10 s");
     let max_lag = max_lag as isize;
-    let correlation = |lag| {
-        let (r, e) = overlap(&reference, &estimate, lag);
-        let n = r.len().min(window);
-        dot(&r[..n], &e[..n]) / norm
-    };
     let (lag, corr) = (-max_lag..=max_lag)
-        .map(|lag| (lag, correlation(lag)))
+        .map(|lag| {
+            let (r, e) = overlap(r_head, e_head, lag);
+            (lag, dot(r, e) / norm)
+        })
         .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
         .context("no lag to search")?;
 
     let (r, e) = overlap(&reference, &estimate, lag);
-    let signal = dot(r, r);
+    let (signal, estimate_energy) = (dot(r, r), dot(e, e));
+    ensure!(
+        signal > 0.0 && estimate_energy > 0.0,
+        "a file is silent where the files overlap at lag {lag:+}"
+    );
     let esr = |gain: f64| {
         r.iter()
             .zip(e)
@@ -179,7 +186,7 @@ fn compare(reference: &Path, estimate: &Path, max_lag: usize) -> Result<()> {
             .sum::<f64>()
             / signal
     };
-    let gain = dot(r, e) / dot(e, e);
+    let gain = dot(r, e) / estimate_energy;
     println!("lag            {lag:+} samples (estimate is late when negative)");
     println!("correlation    {corr:+.3}");
     println!("ESR            {:.4}", esr(1.0));
