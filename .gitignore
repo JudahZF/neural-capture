@@ -1,0 +1,8 @@
+/target/
+.env
+.keys
+*.key
+# Captures are user or third-party data. Do not commit them.
+*.capture.pb
+*.cns
+*.wav

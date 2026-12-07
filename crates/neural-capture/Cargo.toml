@@ -1,0 +1,16 @@
+[package]
+name = "neural-capture"
+description = "Parse and run Quad Cortex neural captures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+prost.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
