@@ -37,6 +37,8 @@ pub enum ProcessorError {
     HighPass { frequency: f32, bandwidth: f32 },
     #[error("the pre-filter energy is not finite, so it cannot be normalized")]
     PreFilterEnergy,
+    #[error("the network's zero-input values are not finite")]
+    NetworkOverflow,
 }
 
 /// The stock activation: a soft clip, `x (1 - |x| / 4)` on `[-2, 2]`, ±1 outside.
@@ -199,7 +201,7 @@ fn affine(layer: &Layer, input: &[f32], output: &mut [f32]) {
 }
 
 impl Network {
-    fn new(capture: &Capture) -> Self {
+    fn new(capture: &Capture) -> Result<Self, ProcessorError> {
         let width = capture.layer_sizes().max().unwrap_or(1);
         let (mut a, mut b) = (vec![0.0; width], vec![0.0; width]);
         // Seed each neuron with its zero-input pre-activation. The zero-input pass
@@ -217,15 +219,19 @@ impl Network {
             })
             .collect();
         let zero_output = previous.last().map_or(0.0, |seeds| seeds[0]);
-        Self {
+        let baseline = capture.post_gain * clip(zero_output);
+        if !previous.iter().flatten().all(|s| s.is_finite()) || !baseline.is_finite() {
+            return Err(ProcessorError::NetworkOverflow);
+        }
+        Ok(Self {
             layers: capture.layers.clone().into(),
             previous,
             pre_gain: capture.pre_gain,
             post_gain: capture.post_gain,
-            baseline: capture.post_gain * clip(zero_output),
+            baseline,
             a: a.into(),
             b: b.into(),
-        }
+        })
     }
 
     fn tick(&mut self, x: f32) -> f32 {
@@ -301,7 +307,7 @@ impl Processor {
         let high_pass = || HighPass::new(capture.high_pass_frequency, capture.high_pass_bandwidth);
         let energy: f32 = capture.pre_filter.iter().map(|t| t * t).sum();
         let scale = 1.0 / (energy.sqrt() + NORMALIZE_EPSILON);
-        if !energy.is_finite() || !scale.is_finite() || scale == 0.0 {
+        if !energy.is_finite() {
             return Err(ProcessorError::PreFilterEnergy);
         }
         Ok(Self {
@@ -314,7 +320,7 @@ impl Processor {
                     .collect::<Vec<_>>(),
             ),
             resampler: Resampler::new(),
-            network: Network::new(capture),
+            network: Network::new(capture)?,
             post_filter: Fir::new(capture.post_filter.clone()),
             output_high_pass: high_pass()?,
         })
@@ -379,7 +385,7 @@ mod tests {
     #[test]
     fn network_matches_hand_calculation_and_maps_silence_to_zero() {
         let capture = Capture::try_from(sample()).unwrap();
-        let mut network = Network::new(&capture);
+        let mut network = Network::new(&capture).unwrap();
         assert_eq!(network.tick(0.0), 0.0);
 
         // Hold the input. Each layer settles one tick after the layer before it; then

@@ -91,9 +91,15 @@ fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
         path.display(),
         spec.sample_rate
     );
-    let samples = match spec.sample_format {
+    let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
         hound::SampleFormat::Int => {
+            ensure!(
+                (1..=32).contains(&spec.bits_per_sample),
+                "{} has an unsupported bit depth of {}",
+                path.display(),
+                spec.bits_per_sample
+            );
             let scale = 1.0 / (1_i64 << (spec.bits_per_sample - 1)) as f32;
             reader
                 .samples::<i32>()
@@ -101,6 +107,11 @@ fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
                 .collect::<Result<_, _>>()?
         }
     };
+    ensure!(
+        samples.iter().all(|x| x.is_finite()),
+        "{} has non-finite samples",
+        path.display()
+    );
     Ok((samples, spec))
 }
 
@@ -108,6 +119,10 @@ fn render(capture: &Path, input: &Path, output: &Path) -> Result<()> {
     let mut processor = Processor::new(&load(capture)?)?;
     let (mut samples, spec) = read_wav(input)?;
     processor.process(&mut samples);
+    ensure!(
+        samples.iter().all(|x| x.is_finite()),
+        "the render is not finite; the capture overflows on this input"
+    );
 
     let out_spec = hound::WavSpec {
         bits_per_sample: 32,
@@ -153,10 +168,6 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
 fn compare(reference: &Path, estimate: &Path, max_lag: usize) -> Result<()> {
     let (reference, _) = read_wav(reference)?;
     let (estimate, _) = read_wav(estimate)?;
-    ensure!(
-        reference.iter().chain(&estimate).all(|x| x.is_finite()),
-        "a file has non-finite samples"
-    );
     let window = 10 * SAMPLE_RATE as usize;
     let (r_head, e_head) = (
         &reference[..reference.len().min(window)],
@@ -164,7 +175,8 @@ fn compare(reference: &Path, estimate: &Path, max_lag: usize) -> Result<()> {
     );
     let norm = (dot(r_head, r_head) * dot(e_head, e_head)).sqrt();
     ensure!(norm > 0.0, "a file is silent in its first 10 s");
-    let max_lag = max_lag as isize;
+    // Lags beyond the windows have no overlap, so bound the search before the cast.
+    let max_lag = max_lag.min(r_head.len().max(e_head.len())) as isize;
     let (lag, corr) = (-max_lag..=max_lag)
         .map(|lag| {
             let (r, e) = overlap(r_head, e_head, lag);
@@ -172,6 +184,10 @@ fn compare(reference: &Path, estimate: &Path, max_lag: usize) -> Result<()> {
         })
         .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
         .context("no lag to search")?;
+    ensure!(
+        corr != 0.0,
+        "no correlation in the first 10 s at any lag up to ±{max_lag}"
+    );
 
     let (r, e) = overlap(&reference, &estimate, lag);
     let (signal, estimate_energy) = (dot(r, r), dot(e, e));

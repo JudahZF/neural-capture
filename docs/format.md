@@ -21,7 +21,7 @@ Names and types are from the descriptor. It says `syntax: "proto3"`; a comment i
 | 1 | `sample_rate` | float | `48000.0` in all | Stock checks for about 48 kHz (tetrad) |
 | 2 | `pre_filter_length` | uint32 | `512` in all | Count of field 4; stock requires 512 (tetrad) |
 | 3 | `post_filter_length` | uint32 | `2048` in all | Count of field 5; stock requires 2048 (tetrad) |
-| 4 | `pre_filter_coefficients` | repeated float | 512 values, unit energy in all | FIR before the network; stock normalizes it to unit energy (tetrad) |
+| 4 | `pre_filter_coefficients` | repeated float | 512 values, near unit energy in all | FIR before the network; stock normalizes it to unit energy (tetrad) |
 | 5 | `post_filter_coefficients` | repeated float | 2048 values | FIR after the network, used as stored (tetrad) |
 | 6 | `constant_pre_gain` | float | 0.88 … 477, median 7.8 | α: multiplies the network input (tetrad; see `model.md` on log/exp) |
 | 7 | `constant_post_gain` | float | 0.10 … 0.92, median 0.24 | β: multiplies the network output (tetrad; as above) |

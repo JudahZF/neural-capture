@@ -36,4 +36,4 @@ processor.process(&mut block); // &mut [f32] at 48 kHz; no allocation
 
 ## License
 
-MIT or Apache-2.0, at your option. The DSP math is ported from [tetrad](https://github.com/JudahZF/tetrad) (GPL-3.0) by its author, who releases it here under these licenses.
+MIT or Apache-2.0, at your option. The DSP math is ported from [tetrad](https://github.com/JudahZF/tetrad) (GPL-3.0-or-later) by its author, who releases it here under these licenses.

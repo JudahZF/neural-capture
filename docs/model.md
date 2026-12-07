@@ -15,7 +15,7 @@ Stage order is from tetrad `pipeline.rs` (`process_block_inner`, and the doc com
 | Stage | What it does | Source |
 | --- | --- | --- |
 | High-pass | Biquad, transposed direct form II. `g = tan(π f / 48000)`, `d = 1 / (g² + (1 + g·bw))`, `b = [d, −2d, d]`, `a1 = 2d(g² − 1)`, `a2 = d(g² + (1 − g·bw))`. Off below 1 Hz. The same filter runs at the input and the output. | tetrad `filters.rs`, `filters/processing.rs`, `pipeline.rs` `new` |
-| Pre FIR | 512 taps, `taps[0]` on the newest sample, scaled by `1 / (√Σt² + 1e-6)`. All 431 captures start near unit energy (Σt² is 0.9999998 to 1.0000002), so the scale is 0.9999986 to 0.9999996: a change of about one part per million. | tetrad `filters.rs` `normalize_v1_prefilter_reference` |
+| Pre FIR | 512 taps, `taps[0]` on the newest sample, scaled by `1 / (√Σt² + 1e-6)`. All 431 captures start near unit energy. Summed in `f32` as the crate and tetrad do, Σt² is 0.9999988 to 1.0000010, so the scale is 0.9999986 to 0.9999996: a change of about one part per million. | tetrad `filters.rs` `normalize_v1_prefilter_reference` |
 | Resampling | ×2 up before the network and ×2 down after it, both with one symmetric 32-tap filter (16 stored coefficients). Decimation keeps the even 96 kHz sample. | tetrad `resampling.rs` |
 | Network | `α·x` into dense layers. Each neuron sums `w₀x₀ + b`, then the other products. Every neuron, including the output, applies ADAA of `clip(x) = c(1 − |c|/4)`, `c = clamp(x, ±2)`. If the step is ≤ 1e-4, ADAA uses `clip` of the midpoint. | tetrad `reference.rs`, `network.rs` |
 | Network state | Each neuron's ADAA history starts at its zero-input pre-activation. The zero-input pass uses plain `clip`. | tetrad `network.rs` `NeuralCore::new` |
@@ -67,4 +67,4 @@ The variant runs used a scratch copy of the crate, not shipped code.
 
 1. Play a known signal through a capture on the QC itself, with no other blocks, and record it. Compare that with `nc render` to settle polarity, delay and the resampler.
 2. Recover the stock 32-tap resampling table.
-3. Speed: a 21 s file renders in about 1 s on one core of a Ryzen 5 9600X (about 20× real time), with direct-form FIRs. If more speed is needed, use FFT convolution for the 2048-tap post FIR first.
+3. Speed: a 21 s file renders in 1.2 to 1.6 s on one core of a Ryzen 5 9600X (about 13× to 17× real time), with direct-form FIRs. The measurements on 2026-12-07 varied with machine load. If more speed is needed, use FFT convolution for the 2048-tap post FIR first.
