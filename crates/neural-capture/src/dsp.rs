@@ -60,8 +60,12 @@ fn adaa(x: f32, previous: &mut f32) -> f32 {
     let difference = x - *previous;
     let y = if difference.abs() <= ADAA_EPSILON {
         clip((x + *previous) / 2.0)
-    } else {
+    } else if difference.is_finite() {
         (clip_integral(x) - clip_integral(*previous)) / difference
+    } else {
+        // Finite operands near ±f32::MAX can overflow the subtraction; widen.
+        let rise = f64::from(clip_integral(x)) - f64::from(clip_integral(*previous));
+        (rise / (f64::from(x) - f64::from(*previous))) as f32
     };
     *previous = x;
     y
@@ -137,9 +141,11 @@ impl HighPass {
         let v = g * bandwidth;
         let d = 1.0 / (g2 + (1.0 + v));
         let a = [2.0 * d * (g2 - 1.0), d * (g2 + (1.0 - v))];
-        // The f32 coefficients must keep both poles inside the unit circle. Near
-        // 1 Hz, rounding can push a pole outside it.
-        let stable = a[1].abs() < 1.0 && a[0].abs() < 1.0 + a[1];
+        // The f32 coefficients must not put a pole outside the unit circle. Below
+        // about 2.64 Hz, rounding can do so. A pole exactly at z = 1 is allowed: the
+        // double zero there cancels it. The check runs in f64 so it does not round.
+        let [a1, a2] = a.map(f64::from);
+        let stable = a2.abs() < 1.0 && -a1 <= 1.0 + a2 && a1 < 1.0 + a2;
         if !d.is_finite() || d == 0.0 || !stable {
             return Err(ProcessorError::HighPass {
                 frequency,
@@ -384,7 +390,9 @@ mod tests {
             }
         }
         assert_eq!(HighPass::new(0.0, 2.0).unwrap().b, [1.0, 0.0, 0.0]);
-        assert!(HighPass::new(20.0, 2.0).is_ok());
+        for frequency in [1.005, 2.0, 20.0] {
+            assert!(HighPass::new(frequency, 2.0).is_ok(), "{frequency}");
+        }
         // f32 rounding puts a pole at about 1.00015 here.
         assert!(HighPass::new(1.002, 2.0).is_err());
     }

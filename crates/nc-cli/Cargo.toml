@@ -1,6 +1,6 @@
 [package]
 name = "nc-cli"
-description = "Inspect and render Quad Cortex neural captures"
+description = "Inspect, render and compare Quad Cortex neural captures"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

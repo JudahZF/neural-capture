@@ -17,7 +17,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Print the structure of one or more `.capture.pb` files.
-    Inspect { files: Vec<PathBuf> },
+    Inspect {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Run a mono 48 kHz WAV file through a capture and write a 32-bit float WAV file.
     Render {
         capture: PathBuf,
@@ -76,8 +79,11 @@ fn inspect(path: &Path) -> Result<()> {
 
 /// Read a mono 48 kHz WAV file as `f32`. Integer samples are scaled to [-1, 1].
 fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
-    let mut reader =
-        hound::WavReader::open(path).with_context(|| format!("open {}", path.display()))?;
+    // Read once, so pipes such as /dev/stdin work and the header check sees the
+    // same bytes that hound decodes.
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(&bytes))
+        .with_context(|| format!("open {}", path.display()))?;
     let spec = reader.spec();
     ensure!(
         spec.channels == 1,
@@ -96,7 +102,7 @@ fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
         hound::SampleFormat::Int => {
             // Hound 3.5 misreads integer samples stored in a wider container (for
             // example 24 valid bits in 4 bytes), so refuse them.
-            let container_bits = 8 * block_align(path)?;
+            let container_bits = 8 * block_align(&bytes).context(path.display().to_string())?;
             ensure!(
                 container_bits == spec.bits_per_sample,
                 "{} stores {}-bit samples in {}-bit containers; convert it to 32-bit float first",
@@ -126,8 +132,7 @@ fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
 }
 
 /// Bytes per mono frame (`nBlockAlign`) from the WAV `fmt ` chunk.
-fn block_align(path: &Path) -> Result<u16> {
-    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+fn block_align(bytes: &[u8]) -> Result<u16> {
     let mut pos = 12;
     while let Some(header) = bytes.get(pos..pos + 8) {
         let size = u32::from_le_bytes(header[4..8].try_into()?) as usize;
@@ -137,7 +142,7 @@ fn block_align(path: &Path) -> Result<u16> {
         }
         pos = pos + 8 + size + size % 2;
     }
-    anyhow::bail!("{} has no fmt chunk", path.display())
+    anyhow::bail!("no fmt chunk")
 }
 
 fn render(capture: &Path, input: &Path, output: &Path) -> Result<()> {

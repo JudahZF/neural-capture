@@ -31,6 +31,7 @@ Stage order is from tetrad `pipeline.rs` (`process_block_inner`, and the doc com
 | Weight order | Output-major, as tetrad `v1.rs` reads it. The private RE notes behind tetrad mark the serialized slot mapping as inferred, not confirmed. For a 1-2-2-1 network this affects only the middle 2×2 layer. |
 | Arithmetic | Host `f32` with Rust division. Stock uses SHARC arithmetic, and `RECIPS` with Newton refinement for the ADAA quotient. tetrad marks this as unverified (`reference.rs`, `AdaaClip::process`). |
 | User controls | The stock path also has an input gain, three tone filters and an output gain. This crate leaves them out. In tetrad's recovered laws, a normalized value of 0.5 gives unity gain for the gains (`reference.rs` `gain_target`) and the tones (`tones.rs`). Which values the device sends by default is not verified. |
+| High-pass range | This crate refuses a high-pass whose `f32` coefficients put a pole outside the unit circle. Rounding causes this only for some settings below about 2.64 Hz (scanned 1 to 200 Hz in 0.0005 Hz steps, bandwidths 0.25 to 8). tetrad accepts them. All captures seen use 0 (off) or 20 Hz. |
 | Sample rate | Only 48 kHz. The stock high-pass and resampler are fixed at 48 kHz. |
 | Lengths | This crate accepts any filter lengths and any network from 1 to 1 value. In tetrad, the runtime record parser requires 512 and 2048 taps (`v1.rs` `parse_prefix`), and the neural core requires 1-2-2-1 (`v1.rs` `network_parameters`). All captures seen use these. |
 
