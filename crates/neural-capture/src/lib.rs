@@ -4,9 +4,9 @@
 //! - [`Processor`] runs a capture on 48 kHz audio, one sample at a time, without
 //!   allocation.
 //!
-//! The format and the signal chain come from the stock firmware; see `docs/`. The
-//! 2× resampling filter is this crate's own design, so output is close to the
-//! device but not bit-exact.
+//! The format comes from the stock firmware and the signal chain from DSP math
+//! recovered from it. The 2× resampling filter is this crate's own design. Output is
+//! not bit-exact, and its accuracy against the device is not measured; see `docs/`.
 
 mod dsp;
 mod format;

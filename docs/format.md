@@ -1,6 +1,8 @@
 # Capture file format
 
-This page covers the **decrypted** V1 capture: one `captureProto.Capture` protobuf message. This repo does not decrypt. On the device, a capture is `Captures/<folder>/<hash>.cns`, encrypted with AES-128-CTR, with an encrypted `<hash>.json` metadata file beside it. `<hash>` is 64 hex digits.
+This page covers the **decrypted** V1 capture: one `captureProto.Capture` protobuf message. This repo does not decrypt.
+
+On the device, captures are encrypted. In the backup used here, all 431 were rows in the `zenui.db` SQLite database: 42 own captures and 389 downloads. 40 of the own captures were also files, `Captures/My Captures_legacy/<hash>.cns`, each with an encrypted `<hash>.json` metadata file beside it.
 
 ## Sources
 
@@ -12,17 +14,17 @@ This page covers the **decrypted** V1 capture: one `captureProto.Capture` protob
 
 ## Message
 
-Names and types are from the descriptor (proto3). Absent singular fields decode as zero. Repeated scalars are packed.
+Names and types are from the descriptor. It says `syntax: "proto3"`; a comment in tetrad `stored.rs` says proto2, which the descriptor contradicts. Absent singular fields decode as zero. Repeated scalars are packed.
 
 | # | Name | Type | Values in the data | Use (source) |
 | --- | --- | --- | --- | --- |
 | 1 | `sample_rate` | float | `48000.0` in all | Stock checks for about 48 kHz (tetrad) |
 | 2 | `pre_filter_length` | uint32 | `512` in all | Count of field 4; stock requires 512 (tetrad) |
 | 3 | `post_filter_length` | uint32 | `2048` in all | Count of field 5; stock requires 2048 (tetrad) |
-| 4 | `pre_filter_coefficients` | repeated float | 512 values | FIR before the network, normalized to unit energy (tetrad) |
+| 4 | `pre_filter_coefficients` | repeated float | 512 values, unit energy in all | FIR before the network; stock normalizes it to unit energy (tetrad) |
 | 5 | `post_filter_coefficients` | repeated float | 2048 values | FIR after the network, used as stored (tetrad) |
-| 6 | `constant_pre_gain` | float | 0.88 … 477, median 7.8 | α: multiplies the network input (tetrad) |
-| 7 | `constant_post_gain` | float | 0.10 … 0.92, median 0.24 | β: multiplies the network output (tetrad) |
+| 6 | `constant_pre_gain` | float | 0.88 … 477, median 7.8 | α: multiplies the network input (tetrad; see `model.md` on log/exp) |
+| 7 | `constant_post_gain` | float | 0.10 … 0.92, median 0.24 | β: multiplies the network output (tetrad; as above) |
 | 8 | `number_of_layers` | uint32 | `3` in all | Count of field 10 |
 | 9 | `layer_sizes` | repeated uint32 | `[1, 2, 2, 1]` in all | Layer widths, `number_of_layers + 1` values |
 | 10 | `weights_and_biases` | repeated message | 3 layers | See below |
@@ -35,24 +37,22 @@ The 3 captures with a 20 Hz high-pass are downloaded `VX100` captures.
 
 | # | Name | Count | Order |
 | --- | --- | --- | --- |
-| 1 | `weights` | `inputs * outputs` | Output-major: `weights[o * inputs + i]` (tetrad, `v1.rs` `network_parameters`) |
+| 1 | `weights` | `inputs * outputs` | Output-major, `weights[o * inputs + i]`, as tetrad `v1.rs` `network_parameters` reads it. The mapping is inferred; see `model.md`. |
 | 2 | `biases` | `outputs` | |
 
 ## Runtime record
 
 The stock converter turns the message into a flat little-endian record for the DSP: `sample_rate`, the two lengths, the pre then post coefficients, `constant_pre_gain`, `constant_post_gain`, `number_of_layers`, `layer_sizes`, then each layer's weights and biases, then `high_pass_frequency` and `high_pass_bandwidth` (tetrad, `stored.rs`). For a 1-2-2-1 network this is 2585 words, or 10340 bytes.
 
-An older note in the QC workspace (`research/archive/2025-capture-decryption/docs/PROTOBUF_STRUCTURES.md`) describes this record as a "V2 flat payload". Its layout is right, but its names are not: its `scale` is `sample_rate`, its "magic" words `0x200` and `0x800` are the filter lengths 512 and 2048, its `reserved0/1` are the two constant gains, and its `trailer0/1` are the high-pass fields.
-
 ## Metadata
 
-The encrypted `.json` beside each `.cns` decrypts to the metadata. Values in the data:
+The decrypted metadata is a JSON object. Values in the data:
 
 | Key | Values |
 | --- | --- |
 | `version` | `"1"` in all. Stock treats `"2"` as the NC2 format and anything else as V1 (tetrad, `stored.rs`). |
-| `parametersBlockLength` | `"10340"` in all: the runtime record size above. |
-| `hash` | Same as the `.cns` file name. It is not the SHA-256 of the encrypted `.cns` or of the decrypted message (checked). How it is made is not known. |
+| `parametersBlockLength` | `"10340"` in all: the runtime record size. |
+| `hash` | SHA-256 of the runtime record, as lowercase hex. Checked: it matches in all 431. tetrad computes the same hash for a new capture (`session.rs`). For file captures it is also the `.cns` file name. |
 | `deviceType` | `amp_and_cab` 199, `amp_combo` 127, `pedal` 57, `default` 43, `amp_head` 5 |
 | `instrumentType` | `guitar` 357, `instrument_not_set` 65, `bass` 7, `vocal` 2 |
 | `gainType` | Integers 1–10 |

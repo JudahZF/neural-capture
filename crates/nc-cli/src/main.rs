@@ -74,7 +74,7 @@ fn inspect(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read a mono 48 kHz WAV file as `f32` in [-1, 1].
+/// Read a mono 48 kHz WAV file as `f32`. Integer samples are scaled to [-1, 1).
 fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
     let mut reader =
         hound::WavReader::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -147,16 +147,23 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
 
 /// Pick the lag with the largest absolute correlation over the first 10 s, then
 /// report the error-to-signal ratio as is and with the least-squares gain, which
-/// also absorbs a polarity flip.
+/// also absorbs a polarity flip. The correlation is normalized by each file's
+/// energy in the whole window, so lags with a short overlap score low.
 fn compare(reference: &Path, estimate: &Path, max_lag: usize) -> Result<()> {
     let (reference, _) = read_wav(reference)?;
     let (estimate, _) = read_wav(estimate)?;
     let window = 10 * SAMPLE_RATE as usize;
+    let head = |x: &[f32]| dot(&x[..x.len().min(window)], &x[..x.len().min(window)]);
+    let norm = (head(&reference) * head(&estimate)).sqrt();
+    ensure!(
+        norm.is_finite() && norm > 0.0,
+        "a file is silent or not finite in its first 10 s"
+    );
     let max_lag = max_lag as isize;
     let correlation = |lag| {
         let (r, e) = overlap(&reference, &estimate, lag);
-        let (r, e) = (&r[..r.len().min(window)], &e[..e.len().min(window)]);
-        dot(r, e) / (dot(r, r) * dot(e, e)).sqrt()
+        let n = r.len().min(window);
+        dot(&r[..n], &e[..n]) / norm
     };
     let (lag, corr) = (-max_lag..=max_lag)
         .map(|lag| (lag, correlation(lag)))

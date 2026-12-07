@@ -41,7 +41,7 @@ pub struct RawLayer {
     pub biases: Vec<f32>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq)]
 pub enum FormatError {
     #[error("not a capture protobuf: {0}")]
     Decode(#[from] prost::DecodeError),
@@ -51,10 +51,8 @@ pub enum FormatError {
         expected: usize,
         found: usize,
     },
-    #[error("the network must take and return one value; layer sizes are {0:?}")]
-    NotMono(Vec<u32>),
-    #[error("a layer size is zero")]
-    EmptyLayer,
+    #[error("layer sizes {0:?} do not form a network from one value to one value")]
+    Shape(Vec<usize>),
     #[error("{0} is not finite")]
     NonFinite(&'static str),
 }
@@ -68,7 +66,8 @@ pub struct Layer {
     pub biases: Vec<f32>,
 }
 
-/// A capture whose sizes agree with each other and whose values are finite.
+/// A decoded capture. [`Capture::decode`] returns only captures that pass
+/// [`Capture::validate`]; check again after you change the fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Capture {
     pub sample_rate: f32,
@@ -95,6 +94,44 @@ impl Capture {
             .map(|l| l.inputs)
             .into_iter()
             .chain(self.layers.iter().map(|l| l.outputs))
+    }
+
+    /// Check that the layers chain from one input to one output with nonzero
+    /// widths, that every tensor has its size, and that every value is finite.
+    /// Filter lengths are not restricted; stock requires 512 and 2048.
+    pub fn validate(&self) -> Result<(), FormatError> {
+        let shape_ok = !self.layers.is_empty()
+            && self.layers.first().is_some_and(|l| l.inputs == 1)
+            && self.layers.last().is_some_and(|l| l.outputs == 1)
+            && self.layers.iter().all(|l| l.inputs > 0 && l.outputs > 0)
+            && self.layers.windows(2).all(|w| w[0].outputs == w[1].inputs);
+        if !shape_ok {
+            return Err(FormatError::Shape(self.layer_sizes().collect()));
+        }
+        for layer in &self.layers {
+            let expected = layer
+                .inputs
+                .checked_mul(layer.outputs)
+                .ok_or_else(|| FormatError::Shape(self.layer_sizes().collect()))?;
+            check_len("weights", expected, layer.weights.len())?;
+            check_len("biases", layer.outputs, layer.biases.len())?;
+            check_finite(
+                "weights_and_biases",
+                layer.weights.iter().chain(&layer.biases),
+            )?;
+        }
+        check_finite("pre_filter_coefficients", &self.pre_filter)?;
+        check_finite("post_filter_coefficients", &self.post_filter)?;
+        check_finite(
+            "scalar field",
+            &[
+                self.sample_rate,
+                self.pre_gain,
+                self.post_gain,
+                self.high_pass_frequency,
+                self.high_pass_bandwidth,
+            ],
+        )
     }
 }
 
@@ -136,54 +173,29 @@ impl TryFrom<RawCapture> for Capture {
             raw.post_filter_coefficients.len(),
         )?;
         let layer_count = raw.number_of_layers as usize;
-        check_len("layer_sizes", layer_count + 1, raw.layer_sizes.len())?;
         check_len(
             "weights_and_biases",
             layer_count,
             raw.weights_and_biases.len(),
         )?;
-        if raw.layer_sizes.contains(&0) {
-            return Err(FormatError::EmptyLayer);
-        }
-        if raw.layer_sizes.first() != Some(&1) || raw.layer_sizes.last() != Some(&1) {
-            return Err(FormatError::NotMono(raw.layer_sizes));
-        }
+        check_len(
+            "layer_sizes",
+            layer_count.saturating_add(1),
+            raw.layer_sizes.len(),
+        )?;
 
         let layers = raw
             .layer_sizes
             .windows(2)
             .zip(raw.weights_and_biases)
-            .map(|(pair, layer)| {
-                let (inputs, outputs) = (pair[0] as usize, pair[1] as usize);
-                check_len("weights", inputs * outputs, layer.weights.len())?;
-                check_len("biases", outputs, layer.biases.len())?;
-                check_finite(
-                    "weights_and_biases",
-                    layer.weights.iter().chain(&layer.biases),
-                )?;
-                Ok(Layer {
-                    inputs,
-                    outputs,
-                    weights: layer.weights,
-                    biases: layer.biases,
-                })
+            .map(|(pair, layer)| Layer {
+                inputs: pair[0] as usize,
+                outputs: pair[1] as usize,
+                weights: layer.weights,
+                biases: layer.biases,
             })
-            .collect::<Result<_, FormatError>>()?;
-
-        check_finite("pre_filter_coefficients", &raw.pre_filter_coefficients)?;
-        check_finite("post_filter_coefficients", &raw.post_filter_coefficients)?;
-        check_finite(
-            "scalar field",
-            &[
-                raw.sample_rate,
-                raw.constant_pre_gain,
-                raw.constant_post_gain,
-                raw.high_pass_frequency,
-                raw.high_pass_bandwidth,
-            ],
-        )?;
-
-        Ok(Self {
+            .collect();
+        let capture = Self {
             sample_rate: raw.sample_rate,
             pre_filter: raw.pre_filter_coefficients,
             post_filter: raw.post_filter_coefficients,
@@ -192,7 +204,9 @@ impl TryFrom<RawCapture> for Capture {
             layers,
             high_pass_frequency: raw.high_pass_frequency,
             high_pass_bandwidth: raw.high_pass_bandwidth,
-        })
+        };
+        capture.validate()?;
+        Ok(capture)
     }
 }
 
@@ -251,5 +265,11 @@ pub(crate) mod tests {
                 found: 3
             })
         ));
+
+        let mut raw = sample();
+        raw.number_of_layers = 0;
+        raw.layer_sizes = vec![1];
+        raw.weights_and_biases.clear();
+        assert_eq!(Capture::try_from(raw), Err(FormatError::Shape(vec![])));
     }
 }

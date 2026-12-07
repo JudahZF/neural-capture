@@ -9,7 +9,7 @@
 
 use std::f32::consts::PI;
 
-use crate::{Capture, Layer};
+use crate::{Capture, FormatError, Layer};
 
 /// The only rate the stock high-pass and resampler support.
 pub const SAMPLE_RATE: f32 = 48_000.0;
@@ -24,8 +24,13 @@ const ADAA_EPSILON: f32 = 1e-4;
 /// Stock pre-filter normalization epsilon (bits `0x358637bd`).
 const NORMALIZE_EPSILON: f32 = 1e-6;
 
+/// Stock cubic coefficient of the clip antiderivative (bits `0xbdaaaaab`).
+const CLIP_INTEGRAL_CUBIC: f32 = -1.0 / 12.0;
+
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum ProcessorError {
+    #[error(transparent)]
+    Invalid(#[from] FormatError),
     #[error("capture sample rate is {0} Hz; only 48000 Hz is supported")]
     SampleRate(f32),
     #[error("high-pass frequency {frequency} Hz with bandwidth {bandwidth} is out of range")]
@@ -42,7 +47,7 @@ fn clip(x: f32) -> f32 {
 fn clip_integral(x: f32) -> f32 {
     let m = x.abs();
     let b = m.min(2.0);
-    m + b * ((-b / 12.0 + 0.5) * b - 1.0)
+    m + b * ((CLIP_INTEGRAL_CUBIC * b + 0.5) * b - 1.0)
 }
 
 /// First-order antiderivative anti-aliasing of [`clip`]. `previous` is the last raw
@@ -58,8 +63,8 @@ fn adaa(x: f32, previous: &mut f32) -> f32 {
     y
 }
 
-/// Direct-form FIR, `taps[0]` on the newest sample. A doubled ring buffer keeps the
-/// history as one contiguous slice.
+/// Direct-form FIR, `taps[0]` on the newest sample, summed from the last tap down as
+/// stock does. A doubled ring buffer keeps the history as one contiguous slice.
 struct Fir {
     taps: Box<[f32]>,
     history: Box<[f32]>,
@@ -94,6 +99,7 @@ impl Fir {
         self.taps
             .iter()
             .zip(window.iter().rev())
+            .rev()
             .map(|(t, h)| t * h)
             .sum()
     }
@@ -124,7 +130,13 @@ impl HighPass {
         let g = (PI * frequency / SAMPLE_RATE).tan();
         let g2 = g * g;
         let v = g * bandwidth;
-        let d = 1.0 / (g2 + 1.0 + v);
+        let d = 1.0 / (g2 + (1.0 + v));
+        if !d.is_finite() || d == 0.0 {
+            return Err(ProcessorError::HighPass {
+                frequency,
+                bandwidth,
+            });
+        }
         Ok(Self {
             b: [d, -2.0 * d, d],
             a: [2.0 * d * (g2 - 1.0), d * (g2 + 1.0 - v)],
@@ -227,36 +239,65 @@ impl Network {
     }
 }
 
+/// 2× interpolation and decimation with one 32-tap filter `h`, as two polyphase
+/// branches up and a full filter down.
+struct Resampler {
+    up_even: Fir,
+    up_odd: Fir,
+    down: Fir,
+}
+
+impl Resampler {
+    fn new() -> Self {
+        let taps = resampler_taps();
+        // Each branch is doubled to keep unity gain.
+        let branch = |phase: usize| -> Vec<f32> {
+            taps.iter()
+                .skip(phase)
+                .step_by(2)
+                .map(|t| 2.0 * t)
+                .collect()
+        };
+        Self {
+            up_even: Fir::new(branch(0)),
+            up_odd: Fir::new(branch(1)),
+            down: Fir::new(taps),
+        }
+    }
+
+    /// The two 96 kHz samples for one 48 kHz input.
+    fn up(&mut self, x: f32) -> (f32, f32) {
+        (self.up_even.tick(x), self.up_odd.tick(x))
+    }
+
+    /// Keep the filtered even sample and only store the odd one, as stock does
+    /// (tetrad `decimate_block`).
+    fn down(&mut self, even: f32, odd: f32) -> f32 {
+        let y = self.down.tick(even);
+        self.down.push(odd);
+        y
+    }
+}
+
 /// Runs one capture on a mono 48 kHz signal. Allocates only in [`Processor::new`].
 pub struct Processor {
     input_high_pass: HighPass,
     pre_filter: Fir,
-    up_even: Fir,
-    up_odd: Fir,
+    resampler: Resampler,
     network: Network,
-    down: Fir,
     post_filter: Fir,
     output_high_pass: HighPass,
 }
 
 impl Processor {
     pub fn new(capture: &Capture) -> Result<Self, ProcessorError> {
+        capture.validate()?;
         if capture.sample_rate != SAMPLE_RATE {
             return Err(ProcessorError::SampleRate(capture.sample_rate));
         }
         let high_pass = || HighPass::new(capture.high_pass_frequency, capture.high_pass_bandwidth);
         let energy: f32 = capture.pre_filter.iter().map(|t| t * t).sum();
         let scale = 1.0 / (energy.sqrt() + NORMALIZE_EPSILON);
-        let resampler = resampler_taps();
-        // Interpolation doubles each polyphase branch to keep unity gain.
-        let branch = |phase: usize| -> Vec<f32> {
-            resampler
-                .iter()
-                .skip(phase)
-                .step_by(2)
-                .map(|t| 2.0 * t)
-                .collect()
-        };
         Ok(Self {
             input_high_pass: high_pass()?,
             pre_filter: Fir::new(
@@ -266,10 +307,8 @@ impl Processor {
                     .map(|t| t * scale)
                     .collect::<Vec<_>>(),
             ),
-            up_even: Fir::new(branch(0)),
-            up_odd: Fir::new(branch(1)),
+            resampler: Resampler::new(),
             network: Network::new(capture),
-            down: Fir::new(resampler),
             post_filter: Fir::new(capture.post_filter.clone()),
             output_high_pass: high_pass()?,
         })
@@ -277,14 +316,13 @@ impl Processor {
 
     pub fn tick(&mut self, x: f32) -> f32 {
         let x = self.pre_filter.tick(self.input_high_pass.tick(x));
-        let (even, odd) = (self.up_even.tick(x), self.up_odd.tick(x));
-        // Decimation keeps every second output, so the even one is only pushed.
-        self.down.push(self.network.tick(even));
-        let y = self.down.tick(self.network.tick(odd));
+        let (even, odd) = self.resampler.up(x);
+        let (even, odd) = (self.network.tick(even), self.network.tick(odd));
+        let y = self.resampler.down(even, odd);
         self.output_high_pass.tick(self.post_filter.tick(y))
     }
 
-    /// Process a block in place. Safe to call from a real-time audio thread.
+    /// Process a block in place, without allocation.
     pub fn process(&mut self, block: &mut [f32]) {
         for sample in block {
             *sample = self.tick(*sample);
@@ -351,17 +389,26 @@ mod tests {
         assert!((network.tick(x) - expected).abs() < 1e-6);
     }
 
+    /// Guards the decimation phase: with the even sample kept, the round trip of a
+    /// symmetric 32-tap filter is symmetric about 15.5 samples, with unity DC gain.
     #[test]
-    fn resampler_round_trip_has_unity_dc_gain() {
-        let mut processor = Processor::new(&Capture::try_from(sample()).unwrap()).unwrap();
-        let (mut even, mut odd, mut down) = (0.0, 0.0, 0.0);
-        for _ in 0..RESAMPLER_TAPS {
-            (even, odd) = (processor.up_even.tick(1.0), processor.up_odd.tick(1.0));
-            processor.down.push(1.0);
-            down = processor.down.tick(1.0);
-        }
-        for y in [even, odd, down] {
-            assert!((y - 1.0).abs() < 1e-5, "{y}");
-        }
+    fn resampler_round_trip_is_centered_on_15_5_samples() {
+        let mut resampler = Resampler::new();
+        let response: Vec<f32> = (0..48)
+            .map(|n| {
+                let (even, odd) = resampler.up(if n == 0 { 1.0 } else { 0.0 });
+                resampler.down(even, odd)
+            })
+            .collect();
+        let gain: f32 = response.iter().sum();
+        let centroid = response
+            .iter()
+            .enumerate()
+            .map(|(k, r)| k as f32 * r)
+            .sum::<f32>()
+            / gain;
+        assert!((gain - 1.0).abs() < 1e-5, "{gain}");
+        assert!((centroid - 15.5).abs() < 1e-4, "{centroid}");
+        assert!((response[15] - response[16]).abs() < 1e-6);
     }
 }
