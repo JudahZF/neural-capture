@@ -74,7 +74,7 @@ fn inspect(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read a mono 48 kHz WAV file as `f32`. Integer samples are scaled to [-1, 1).
+/// Read a mono 48 kHz WAV file as `f32`. Integer samples are scaled to [-1, 1].
 fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
     let mut reader =
         hound::WavReader::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -94,6 +94,16 @@ fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
         hound::SampleFormat::Int => {
+            // Hound 3.5 misreads integer samples stored in a wider container (for
+            // example 24 valid bits in 4 bytes), so refuse them.
+            let container_bits = 8 * block_align(path)?;
+            ensure!(
+                container_bits == spec.bits_per_sample,
+                "{} stores {}-bit samples in {}-bit containers; convert it to 32-bit float first",
+                path.display(),
+                spec.bits_per_sample,
+                container_bits
+            );
             ensure!(
                 (1..=32).contains(&spec.bits_per_sample),
                 "{} has an unsupported bit depth of {}",
@@ -113,6 +123,21 @@ fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
         path.display()
     );
     Ok((samples, spec))
+}
+
+/// Bytes per mono frame (`nBlockAlign`) from the WAV `fmt ` chunk.
+fn block_align(path: &Path) -> Result<u16> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let mut pos = 12;
+    while let Some(header) = bytes.get(pos..pos + 8) {
+        let size = u32::from_le_bytes(header[4..8].try_into()?) as usize;
+        if &header[..4] == b"fmt " {
+            let field = bytes.get(pos + 20..pos + 22).context("short fmt chunk")?;
+            return Ok(u16::from_le_bytes(field.try_into()?));
+        }
+        pos = pos + 8 + size + size % 2;
+    }
+    anyhow::bail!("{} has no fmt chunk", path.display())
 }
 
 fn render(capture: &Path, input: &Path, output: &Path) -> Result<()> {

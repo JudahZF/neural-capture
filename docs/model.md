@@ -5,7 +5,7 @@
 ## Chain
 
 ```text
-48 kHz  x → high-pass → pre FIR (unit energy) → ×2 interpolate
+48 kHz  x → high-pass → normalized pre FIR → ×2 interpolate
 96 kHz    → × α → ADAA network → × β − baseline
 48 kHz    → ×2 decimate → post FIR → high-pass → y
 ```
@@ -36,7 +36,7 @@ Stage order is from tetrad `pipeline.rs` (`process_block_inner`, and the doc com
 
 ## Check against a capture session
 
-The QC keeps the recordings from its last capture session. ZenUI names the stock stimuli `/opt/neuraldsp/sharc_binaries/input.bin` (training, 1 007 616 samples) and `refine.bin` (refiner, 1 276 929 samples). The recordings of the amp's response are `/Captures/input_capture.bin` and `/Captures/refiner_capture.bin`.
+The QC keeps the recordings from its last capture session. ZenUI names the stock stimuli `/opt/neuraldsp/sharc_binaries/input.bin` (training, 1 007 616 samples) and `refine.bin` (refiner, 1 276 929 samples). The recordings of the amp's response are `/Captures/input_capture.bin` and `/Captures/refiner_capture.bin` on the user data partition (`/media/p4` on the device, per tetrad `session.rs`).
 
 One QC backup held one such session. The file times in the backup are 2024-07-17 17:58 and 17:59 UTC. It also held one capture made on that unit, `Tubes`, with a metadata date of 18:20 UTC the same day. The capture was most likely trained on this session, but nothing in the files links them directly.
 

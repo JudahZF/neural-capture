@@ -21,6 +21,6 @@ message Capture {
 }
 
 message layerWeightsAndBiases {
-  repeated float weights = 1;                // output-major: weights[o * inputs + i]
+  repeated float weights = 1;                // output-major, weights[o * inputs + i], as tetrad reads it (inferred)
   repeated float biases = 2;
 }

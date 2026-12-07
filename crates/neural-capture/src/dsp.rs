@@ -136,7 +136,11 @@ impl HighPass {
         let g2 = g * g;
         let v = g * bandwidth;
         let d = 1.0 / (g2 + (1.0 + v));
-        if !d.is_finite() || d == 0.0 {
+        let a = [2.0 * d * (g2 - 1.0), d * (g2 + (1.0 - v))];
+        // The f32 coefficients must keep both poles inside the unit circle. Near
+        // 1 Hz, rounding can push a pole outside it.
+        let stable = a[1].abs() < 1.0 && a[0].abs() < 1.0 + a[1];
+        if !d.is_finite() || d == 0.0 || !stable {
             return Err(ProcessorError::HighPass {
                 frequency,
                 bandwidth,
@@ -144,7 +148,7 @@ impl HighPass {
         }
         Ok(Self {
             b: [d, -2.0 * d, d],
-            a: [2.0 * d * (g2 - 1.0), d * (g2 + (1.0 - v))],
+            a,
             state: [0.0; 2],
         })
     }
@@ -380,6 +384,9 @@ mod tests {
             }
         }
         assert_eq!(HighPass::new(0.0, 2.0).unwrap().b, [1.0, 0.0, 0.0]);
+        assert!(HighPass::new(20.0, 2.0).is_ok());
+        // f32 rounding puts a pole at about 1.00015 here.
+        assert!(HighPass::new(1.002, 2.0).is_err());
     }
 
     #[test]
