@@ -1,14 +1,15 @@
 //! Parse and run Quad Cortex neural captures.
 //!
-//! - [`Capture`] reads a decrypted `.capture.pb` file and checks its shape.
-//! - [`Processor`] runs a capture on audio, one sample at a time, without allocation.
+//! - [`Capture`] reads a decrypted `captureProto.Capture` message and checks it.
+//! - [`Processor`] runs a capture on 48 kHz audio, one sample at a time, without
+//!   allocation.
 //!
-//! The file format is verified. How the device combines the parts is a hypothesis;
-//! see `docs/model.md`. [`ChainConfig`] holds the choices that are not yet known, so
-//! they can be tested against real recordings.
+//! The format and the signal chain come from the stock firmware; see `docs/`. The
+//! 2× resampling filter is this crate's own design, so output is close to the
+//! device but not bit-exact.
 
 mod dsp;
 mod format;
 
-pub use dsp::{Activation, ChainConfig, Processor, WeightOrder};
+pub use dsp::{Processor, ProcessorError, SAMPLE_RATE};
 pub use format::{Capture, FormatError, Layer, RawCapture, RawLayer};

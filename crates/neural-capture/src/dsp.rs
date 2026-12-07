@@ -1,49 +1,65 @@
-//! Run a capture on audio. The signal chain is a hypothesis; see `docs/model.md`.
+//! Run a capture on audio. The chain follows the stock V1 path recovered in
+//! `tetrad-capture`; see `docs/model.md` for sources and the parts that differ.
 //!
 //! ```text
-//! x → × input_gain → input FIR → MLP → output FIR → × output_gain → y
+//! 48 kHz: high-pass → normalized pre FIR → ×2 up
+//! 96 kHz: × pre_gain → ADAA network → × post_gain − baseline
+//! 48 kHz: ×2 down → post FIR → high-pass
 //! ```
+
+use std::f32::consts::PI;
 
 use crate::{Capture, Layer};
 
-/// The nonlinearity on hidden layers. The output layer is always linear.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Activation {
-    #[default]
-    Tanh,
-    Relu,
-    Sigmoid,
+/// The only rate the stock high-pass and resampler support.
+pub const SAMPLE_RATE: f32 = 48_000.0;
+
+/// Taps of this crate's own 2× resampling filter. The stock filter also has 32 taps,
+/// but its values are not recovered.
+const RESAMPLER_TAPS: usize = 32;
+
+/// Stock ADAA threshold (bits `0x38d1b717`).
+const ADAA_EPSILON: f32 = 1e-4;
+
+/// Stock pre-filter normalization epsilon (bits `0x358637bd`).
+const NORMALIZE_EPSILON: f32 = 1e-6;
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum ProcessorError {
+    #[error("capture sample rate is {0} Hz; only 48000 Hz is supported")]
+    SampleRate(f32),
+    #[error("high-pass frequency {frequency} Hz with bandwidth {bandwidth} is out of range")]
+    HighPass { frequency: f32, bandwidth: f32 },
 }
 
-impl Activation {
-    fn apply(self, x: f32) -> f32 {
-        match self {
-            Self::Tanh => x.tanh(),
-            Self::Relu => x.max(0.0),
-            Self::Sigmoid => 1.0 / (1.0 + (-x).exp()),
-        }
-    }
+/// The stock activation: a soft clip, `x (1 - |x| / 4)` on `[-2, 2]`, ±1 outside.
+fn clip(x: f32) -> f32 {
+    let c = x.clamp(-2.0, 2.0);
+    c * (1.0 - c.abs() / 4.0)
 }
 
-/// How a layer's flat weight list maps to its matrix.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WeightOrder {
-    /// `weights[o * inputs + i]`: one row per output.
-    #[default]
-    OutputMajor,
-    /// `weights[i * outputs + o]`: one row per input.
-    InputMajor,
+/// Antiderivative of [`clip`].
+fn clip_integral(x: f32) -> f32 {
+    let m = x.abs();
+    let b = m.min(2.0);
+    m + b * ((-b / 12.0 + 0.5) * b - 1.0)
 }
 
-/// The parts of the signal chain that are not yet confirmed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ChainConfig {
-    pub activation: Activation,
-    pub weight_order: WeightOrder,
+/// First-order antiderivative anti-aliasing of [`clip`]. `previous` is the last raw
+/// pre-activation of this neuron.
+fn adaa(x: f32, previous: &mut f32) -> f32 {
+    let difference = x - *previous;
+    let y = if difference.abs() <= ADAA_EPSILON {
+        clip((x + *previous) / 2.0)
+    } else {
+        (clip_integral(x) - clip_integral(*previous)) / difference
+    };
+    *previous = x;
+    y
 }
 
-/// Direct-form FIR filter over a doubled ring buffer, so the history is always one
-/// contiguous slice.
+/// Direct-form FIR, `taps[0]` on the newest sample. A doubled ring buffer keeps the
+/// history as one contiguous slice.
 struct Fir {
     taps: Box<[f32]>,
     history: Box<[f32]>,
@@ -51,24 +67,30 @@ struct Fir {
 }
 
 impl Fir {
-    fn new(taps: &[f32]) -> Self {
+    fn new(taps: impl Into<Box<[f32]>>) -> Self {
+        let taps = taps.into();
+        let history = vec![0.0; 2 * taps.len()].into();
         Self {
-            taps: taps.into(),
-            history: vec![0.0; 2 * taps.len()].into(),
+            taps,
+            history,
             pos: 0,
         }
     }
 
-    fn tick(&mut self, x: f32) -> f32 {
+    fn push(&mut self, x: f32) {
         let n = self.taps.len();
-        if n == 0 {
-            return 0.0;
+        if n > 0 {
+            self.history[self.pos] = x;
+            self.history[self.pos + n] = x;
+            self.pos = (self.pos + 1) % n;
         }
-        self.history[self.pos] = x;
-        self.history[self.pos + n] = x;
-        // Oldest to newest; the newest sample is at the end.
-        let window = &self.history[self.pos + 1..=self.pos + n];
-        self.pos = (self.pos + 1) % n;
+    }
+
+    fn tick(&mut self, x: f32) -> f32 {
+        self.push(x);
+        let n = self.taps.len();
+        // Oldest to newest; the newest sample is last.
+        let window = &self.history[self.pos..self.pos + n];
         self.taps
             .iter()
             .zip(window.iter().rev())
@@ -77,78 +99,189 @@ impl Fir {
     }
 }
 
-/// A small dense network from one input to one output. Two scratch buffers hold
-/// the activations, so evaluation does not allocate.
-struct Mlp {
+/// Stock biquad high-pass in transposed direct form II. Bandwidth is `1 / Q`.
+struct HighPass {
+    b: [f32; 3],
+    a: [f32; 2],
+    state: [f32; 2],
+}
+
+impl HighPass {
+    fn new(frequency: f32, bandwidth: f32) -> Result<Self, ProcessorError> {
+        if frequency < 1.0 {
+            return Ok(Self {
+                b: [1.0, 0.0, 0.0],
+                a: [0.0; 2],
+                state: [0.0; 2],
+            });
+        }
+        if frequency >= SAMPLE_RATE / 2.0 || bandwidth <= 0.0 {
+            return Err(ProcessorError::HighPass {
+                frequency,
+                bandwidth,
+            });
+        }
+        let g = (PI * frequency / SAMPLE_RATE).tan();
+        let g2 = g * g;
+        let v = g * bandwidth;
+        let d = 1.0 / (g2 + 1.0 + v);
+        Ok(Self {
+            b: [d, -2.0 * d, d],
+            a: [2.0 * d * (g2 - 1.0), d * (g2 + 1.0 - v)],
+            state: [0.0; 2],
+        })
+    }
+
+    fn tick(&mut self, x: f32) -> f32 {
+        let [s1, s2] = self.state;
+        let y = self.b[0] * x + s1;
+        self.state = [
+            self.b[1] * x + s2 - self.a[0] * y,
+            self.b[2] * x - self.a[1] * y,
+        ];
+        y
+    }
+}
+
+/// Windowed-sinc low-pass at a quarter of the 96 kHz rate (24 kHz), Blackman window,
+/// unity DC gain. This is this crate's own design, not the stock table.
+fn resampler_taps() -> [f32; RESAMPLER_TAPS] {
+    let center = (RESAMPLER_TAPS - 1) as f32 / 2.0;
+    let mut taps: [f32; RESAMPLER_TAPS] = std::array::from_fn(|n| {
+        let t = n as f32 - center;
+        let sinc = (0.5 * PI * t).sin() / (PI * t);
+        let phase = 2.0 * PI * n as f32 / (RESAMPLER_TAPS - 1) as f32;
+        sinc * (0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos())
+    });
+    let sum: f32 = taps.iter().sum();
+    taps.iter_mut().for_each(|t| *t /= sum);
+    taps
+}
+
+/// A dense network with ADAA on every neuron, evaluated without allocation.
+struct Network {
     layers: Box<[Layer]>,
-    config: ChainConfig,
+    /// Last raw pre-activation of each neuron, layer by layer.
+    previous: Box<[Box<[f32]>]>,
+    pre_gain: f32,
+    post_gain: f32,
+    /// `post_gain * clip(zero-input output pre-activation)`, so silence maps to zero.
+    baseline: f32,
     a: Box<[f32]>,
     b: Box<[f32]>,
 }
 
-impl Mlp {
-    fn new(layers: &[Layer], config: ChainConfig) -> Self {
-        let width = layers
+/// Stock summation order: the bias is added after the first product.
+fn affine(layer: &Layer, input: &[f32], output: &mut [f32]) {
+    for (o, out) in output[..layer.outputs].iter_mut().enumerate() {
+        let row = &layer.weights[o * layer.inputs..(o + 1) * layer.inputs];
+        let first = row[0] * input[0] + layer.biases[o];
+        *out = row[1..]
             .iter()
-            .map(|l| l.inputs.max(l.outputs))
-            .max()
-            .unwrap_or(1);
+            .zip(&input[1..])
+            .fold(first, |acc, (w, x)| acc + w * x);
+    }
+}
+
+impl Network {
+    fn new(capture: &Capture) -> Self {
+        let width = capture.layer_sizes().max().unwrap_or(1);
+        let (mut a, mut b) = (vec![0.0; width], vec![0.0; width]);
+        // Seed each neuron with its zero-input pre-activation. The zero-input pass
+        // uses the plain clip, not ADAA.
+        let previous: Box<[Box<[f32]>]> = capture
+            .layers
+            .iter()
+            .map(|layer| {
+                affine(layer, &a, &mut b);
+                let seeds: Box<[f32]> = b[..layer.outputs].into();
+                for (next, &raw) in a.iter_mut().zip(&seeds) {
+                    *next = clip(raw);
+                }
+                seeds
+            })
+            .collect();
+        let zero_output = previous.last().map_or(0.0, |seeds| seeds[0]);
         Self {
-            layers: layers.into(),
-            config,
-            a: vec![0.0; width].into(),
-            b: vec![0.0; width].into(),
+            layers: capture.layers.clone().into(),
+            previous,
+            pre_gain: capture.pre_gain,
+            post_gain: capture.post_gain,
+            baseline: capture.post_gain * clip(zero_output),
+            a: a.into(),
+            b: b.into(),
         }
     }
 
-    fn eval(&mut self, x: f32) -> f32 {
+    fn tick(&mut self, x: f32) -> f32 {
         let (mut input, mut output) = (&mut self.a, &mut self.b);
-        input[0] = x;
-        let last = self.layers.len().saturating_sub(1);
-        for (index, layer) in self.layers.iter().enumerate() {
-            for o in 0..layer.outputs {
-                let sum = (0..layer.inputs).fold(layer.biases[o], |acc, i| {
-                    let w = match self.config.weight_order {
-                        WeightOrder::OutputMajor => layer.weights[o * layer.inputs + i],
-                        WeightOrder::InputMajor => layer.weights[i * layer.outputs + o],
-                    };
-                    acc + w * input[i]
-                });
-                output[o] = if index == last {
-                    sum
-                } else {
-                    self.config.activation.apply(sum)
-                };
+        input[0] = self.pre_gain * x;
+        for (layer, previous) in self.layers.iter().zip(self.previous.iter_mut()) {
+            affine(layer, input, output);
+            for (raw, prev) in output.iter_mut().zip(previous.iter_mut()) {
+                *raw = adaa(*raw, prev);
             }
             std::mem::swap(&mut input, &mut output);
         }
-        input[0]
+        self.post_gain * input[0] - self.baseline
     }
 }
 
-/// Runs one capture on a mono signal at the capture's sample rate.
+/// Runs one capture on a mono 48 kHz signal. Allocates only in [`Processor::new`].
 pub struct Processor {
-    input_gain: f32,
-    output_gain: f32,
-    input_fir: Fir,
-    mlp: Mlp,
-    output_fir: Fir,
+    input_high_pass: HighPass,
+    pre_filter: Fir,
+    up_even: Fir,
+    up_odd: Fir,
+    network: Network,
+    down: Fir,
+    post_filter: Fir,
+    output_high_pass: HighPass,
 }
 
 impl Processor {
-    pub fn new(capture: &Capture, config: ChainConfig) -> Self {
-        Self {
-            input_gain: capture.input_gain,
-            output_gain: capture.output_gain,
-            input_fir: Fir::new(&capture.input_filter),
-            mlp: Mlp::new(&capture.layers, config),
-            output_fir: Fir::new(&capture.output_filter),
+    pub fn new(capture: &Capture) -> Result<Self, ProcessorError> {
+        if capture.sample_rate != SAMPLE_RATE {
+            return Err(ProcessorError::SampleRate(capture.sample_rate));
         }
+        let high_pass = || HighPass::new(capture.high_pass_frequency, capture.high_pass_bandwidth);
+        let energy: f32 = capture.pre_filter.iter().map(|t| t * t).sum();
+        let scale = 1.0 / (energy.sqrt() + NORMALIZE_EPSILON);
+        let resampler = resampler_taps();
+        // Interpolation doubles each polyphase branch to keep unity gain.
+        let branch = |phase: usize| -> Vec<f32> {
+            resampler
+                .iter()
+                .skip(phase)
+                .step_by(2)
+                .map(|t| 2.0 * t)
+                .collect()
+        };
+        Ok(Self {
+            input_high_pass: high_pass()?,
+            pre_filter: Fir::new(
+                capture
+                    .pre_filter
+                    .iter()
+                    .map(|t| t * scale)
+                    .collect::<Vec<_>>(),
+            ),
+            up_even: Fir::new(branch(0)),
+            up_odd: Fir::new(branch(1)),
+            network: Network::new(capture),
+            down: Fir::new(resampler),
+            post_filter: Fir::new(capture.post_filter.clone()),
+            output_high_pass: high_pass()?,
+        })
     }
 
     pub fn tick(&mut self, x: f32) -> f32 {
-        let filtered = self.input_fir.tick(x * self.input_gain);
-        self.output_fir.tick(self.mlp.eval(filtered)) * self.output_gain
+        let x = self.pre_filter.tick(self.input_high_pass.tick(x));
+        let (even, odd) = (self.up_even.tick(x), self.up_odd.tick(x));
+        // Decimation keeps every second output, so the even one is only pushed.
+        self.down.push(self.network.tick(even));
+        let y = self.down.tick(self.network.tick(odd));
+        self.output_high_pass.tick(self.post_filter.tick(y))
     }
 
     /// Process a block in place. Safe to call from a real-time audio thread.
@@ -166,25 +299,69 @@ mod tests {
 
     #[test]
     fn fir_impulse_response_is_its_taps() {
-        let taps = [0.5, -1.0, 0.25, 2.0];
-        let mut fir = Fir::new(&taps);
-        let response: Vec<_> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0].map(|x| fir.tick(x)).into();
+        let mut fir = Fir::new(vec![0.5, -1.0, 0.25, 2.0]);
+        let response = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0].map(|x| fir.tick(x));
         assert_eq!(response, [0.5, -1.0, 0.25, 2.0, 0.0, 0.0]);
     }
 
     #[test]
-    fn mlp_matches_hand_calculation() {
-        let capture = Capture::try_from(sample()).unwrap();
-        let x = 0.3_f32;
-        // widths 1-2-2-1, output-major weights, tanh on hidden layers.
-        let h1 = [(1.0 * x).tanh(), (0.1 - x).tanh()];
-        let h2 = [
-            (h1[0] + 2.0 * h1[1]).tanh(),
-            (3.0 * h1[0] + 4.0 * h1[1]).tanh(),
-        ];
-        let expected = 0.5 * h2[0] - 0.5 * h2[1] + 0.2;
+    fn adaa_is_the_mean_of_clip_over_the_step() {
+        let mut previous = 0.0;
+        // The integral of x - x^2/4 over [0, 1] is 1/2 - 1/12.
+        assert!((adaa(1.0, &mut previous) - 5.0 / 12.0).abs() < 1e-6);
+        assert_eq!(previous, 1.0);
+        // A step below the threshold uses the clip of the midpoint.
+        assert_eq!(adaa(1.0, &mut previous), clip(1.0));
+    }
 
-        let mut mlp = Mlp::new(&capture.layers, ChainConfig::default());
-        assert!((mlp.eval(x) - expected).abs() < 1e-6);
+    /// Values from `tetrad-capture`'s `high_pass_threshold_slots_and_bandwidth_multiplier_are_recovered`.
+    #[test]
+    fn high_pass_matches_recovered_coefficients() {
+        for (bandwidth, d, a2) in [
+            (1.0, 1.0 / 3.0, 1.0 / 3.0),
+            (2.0, 0.25, 0.0),
+            (4.0, 1.0 / 6.0, -1.0 / 3.0),
+        ] {
+            let hp = HighPass::new(12_000.0, bandwidth).unwrap();
+            for (actual, expected) in hp.b.iter().chain(&hp.a).zip([d, -2.0 * d, d, 0.0, a2]) {
+                assert!((actual - expected).abs() < 2e-7, "{actual} != {expected}");
+            }
+        }
+        assert_eq!(HighPass::new(0.0, 2.0).unwrap().b, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn network_matches_hand_calculation_and_maps_silence_to_zero() {
+        let capture = Capture::try_from(sample()).unwrap();
+        let mut network = Network::new(&capture);
+        assert_eq!(network.tick(0.0), 0.0);
+
+        // Hold the input. Each layer settles one tick after the layer before it; then
+        // every pre-activation repeats, so ADAA equals the clip.
+        let x = 0.3;
+        for _ in 0..3 {
+            network.tick(x);
+        }
+        let h1 = [clip(2.0 * x), clip(-2.0 * x + 0.1)];
+        let h2 = [clip(h1[0] + 2.0 * h1[1]), clip(3.0 * h1[0] + 4.0 * h1[1])];
+        let z1 = [clip(0.0), clip(0.1)];
+        let zero =
+            clip(0.5 * clip(z1[0] + 2.0 * z1[1]) - 0.5 * clip(3.0 * z1[0] + 4.0 * z1[1]) + 0.2);
+        let expected = 0.5 * clip(0.5 * h2[0] - 0.5 * h2[1] + 0.2) - 0.5 * zero;
+        assert!((network.tick(x) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resampler_round_trip_has_unity_dc_gain() {
+        let mut processor = Processor::new(&Capture::try_from(sample()).unwrap()).unwrap();
+        let (mut even, mut odd, mut down) = (0.0, 0.0, 0.0);
+        for _ in 0..RESAMPLER_TAPS {
+            (even, odd) = (processor.up_even.tick(1.0), processor.up_odd.tick(1.0));
+            processor.down.push(1.0);
+            down = processor.down.tick(1.0);
+        }
+        for y in [even, odd, down] {
+            assert!((y - 1.0).abs() < 1e-5, "{y}");
+        }
     }
 }

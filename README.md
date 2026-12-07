@@ -1,35 +1,37 @@
 # neural-capture
 
-Docs and a Rust library to parse and run Quad Cortex neural captures on a computer.
+Docs and a Rust library to parse and run Quad Cortex V1 neural captures on a computer.
 
-> Status: the file format is verified against 431 real captures. The signal chain is a hypothesis that is not yet matched against device output. See [`docs/model.md`](docs/model.md).
+> Status: the format comes from the protobuf schema in the stock firmware, checked against 431 real captures. The signal chain follows the DSP math recovered in [tetrad](https://github.com/JudahZF/tetrad). Against a real capture session, it matches level and shape, but the output polarity is inverted and the delay differs by 7 samples. These causes are open. See [`docs/model.md`](docs/model.md).
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `docs/format.md` | The decrypted `.capture.pb` format, field by field, with status |
-| `docs/model.md` | The signal model, open questions, and how to confirm them |
-| `crates/neural-capture` | Library: `Capture` (parse and check) and `Processor` (real-time, no allocation) |
-| `crates/nc-cli` | `nc` tool: `inspect` and `render` |
+| `docs/format.md` | The decrypted capture format, field by field, with sources |
+| `docs/capture.proto` | The `captureProto.Capture` schema from the firmware |
+| `docs/model.md` | The signal chain, where it differs from the device, and test results |
+| `crates/neural-capture` | Library: `Capture` (parse and check) and `Processor` (48 kHz, no allocation after setup) |
+| `crates/nc-cli` | `nc` tool: `inspect`, `render` and `compare` |
 
 ## Get captures
 
-This repo reads **decrypted** captures. Use [`qc-backup`](../qc-backup) to pull and decrypt them from your own QC. Capture files are user data or third-party data, so this repo does not include them and `.gitignore` blocks them.
+This repo reads **decrypted** captures. It does not decrypt them. Use a separate tool to pull and decrypt captures from your own QC. Capture files are user data or third-party data, so this repo does not include them, and `.gitignore` blocks them.
 
 ## Use
 
 ```sh
 cargo run --release --bin nc -- inspect path/to/*.capture.pb
 cargo run --release --bin nc -- render capture.capture.pb di.wav out.wav   # mono, 48 kHz
+cargo run --release --bin nc -- compare recording.wav out.wav             # lag, correlation, ESR
 ```
 
 ```rust
-use neural_capture::{Capture, ChainConfig, Processor};
+use neural_capture::{Capture, Processor};
 
 let capture = Capture::decode(&std::fs::read("amp.capture.pb")?)?;
-let mut processor = Processor::new(&capture, ChainConfig::default());
-processor.process(&mut block); // &mut [f32], safe for an audio thread
+let mut processor = Processor::new(&capture)?;
+processor.process(&mut block); // &mut [f32] at 48 kHz; safe on an audio thread
 ```
 
 ## License

@@ -1,10 +1,11 @@
-//! `nc`: inspect decrypted Quad Cortex captures and render audio through them.
+//! `nc`: inspect decrypted Quad Cortex captures, render audio through them, and
+//! compare renders with recordings.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
-use neural_capture::{Activation, Capture, ChainConfig, Processor, WeightOrder};
+use clap::{Parser, Subcommand};
+use neural_capture::{Capture, Processor, SAMPLE_RATE};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -17,30 +18,20 @@ struct Cli {
 enum Command {
     /// Print the structure of one or more `.capture.pb` files.
     Inspect { files: Vec<PathBuf> },
-    /// Run a mono WAV file through a capture and write a 32-bit float WAV file.
+    /// Run a mono 48 kHz WAV file through a capture and write a 32-bit float WAV file.
     Render {
         capture: PathBuf,
         input: PathBuf,
         output: PathBuf,
-        #[arg(long, value_enum, default_value_t = ActivationArg::Tanh)]
-        activation: ActivationArg,
-        #[arg(long, value_enum, default_value_t = WeightOrderArg::OutputMajor)]
-        weight_order: WeightOrderArg,
     },
-}
-
-// Local mirrors keep clap out of the library.
-#[derive(Clone, Copy, ValueEnum)]
-enum ActivationArg {
-    Tanh,
-    Relu,
-    Sigmoid,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum WeightOrderArg {
-    OutputMajor,
-    InputMajor,
+    /// Align an estimate with a reference recording and print the error-to-signal ratio.
+    Compare {
+        reference: PathBuf,
+        estimate: PathBuf,
+        /// Largest lag to search, in samples.
+        #[arg(long, default_value_t = 2000)]
+        max_lag: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -50,22 +41,12 @@ fn main() -> Result<()> {
             capture,
             input,
             output,
-            activation,
-            weight_order,
-        } => {
-            let config = ChainConfig {
-                activation: match activation {
-                    ActivationArg::Tanh => Activation::Tanh,
-                    ActivationArg::Relu => Activation::Relu,
-                    ActivationArg::Sigmoid => Activation::Sigmoid,
-                },
-                weight_order: match weight_order {
-                    WeightOrderArg::OutputMajor => WeightOrder::OutputMajor,
-                    WeightOrderArg::InputMajor => WeightOrder::InputMajor,
-                },
-            };
-            render(&capture, &input, &output, config)
-        }
+        } => render(&capture, &input, &output),
+        Command::Compare {
+            reference,
+            estimate,
+            max_lag,
+        } => compare(&reference, &estimate, max_lag),
     }
 }
 
@@ -76,47 +57,41 @@ fn load(path: &Path) -> Result<Capture> {
 
 fn inspect(path: &Path) -> Result<()> {
     let c = load(path)?;
-    let widths: Vec<_> = c
-        .layers
-        .first()
-        .map(|l| l.inputs)
-        .into_iter()
-        .chain(c.layers.iter().map(|l| l.outputs))
-        .collect();
+    let sizes: Vec<_> = c.layer_sizes().collect();
     println!("{}", path.display());
     println!("  sample rate   {} Hz", c.sample_rate);
     println!(
-        "  filters       in {} taps, out {} taps",
-        c.input_filter.len(),
-        c.output_filter.len()
+        "  filters       pre {} taps, post {} taps",
+        c.pre_filter.len(),
+        c.post_filter.len()
     );
-    println!("  gains         in {}, out {}", c.input_gain, c.output_gain);
-    println!("  network       {widths:?}");
+    println!("  gains         pre {}, post {}", c.pre_gain, c.post_gain);
+    println!("  network       {sizes:?}");
     println!(
-        "  unknown       11={:?} 12={:?}",
-        c.unknown_11, c.unknown_12
+        "  high-pass     {} Hz, bandwidth {}",
+        c.high_pass_frequency, c.high_pass_bandwidth
     );
     Ok(())
 }
 
-fn render(capture: &Path, input: &Path, output: &Path, config: ChainConfig) -> Result<()> {
-    let capture = load(capture)?;
+/// Read a mono 48 kHz WAV file as `f32` in [-1, 1].
+fn read_wav(path: &Path) -> Result<(Vec<f32>, hound::WavSpec)> {
     let mut reader =
-        hound::WavReader::open(input).with_context(|| format!("open {}", input.display()))?;
+        hound::WavReader::open(path).with_context(|| format!("open {}", path.display()))?;
     let spec = reader.spec();
     ensure!(
         spec.channels == 1,
-        "input must be mono; it has {} channels",
+        "{} must be mono; it has {} channels",
+        path.display(),
         spec.channels
     );
     ensure!(
-        spec.sample_rate as f32 == capture.sample_rate,
-        "input is {} Hz but the capture is {} Hz; resample first",
-        spec.sample_rate,
-        capture.sample_rate
+        spec.sample_rate as f32 == SAMPLE_RATE,
+        "{} is {} Hz; resample it to 48000 Hz first",
+        path.display(),
+        spec.sample_rate
     );
-
-    let mut samples: Vec<f32> = match spec.sample_format {
+    let samples = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
         hound::SampleFormat::Int => {
             let scale = 1.0 / (1_i64 << (spec.bits_per_sample - 1)) as f32;
@@ -126,7 +101,13 @@ fn render(capture: &Path, input: &Path, output: &Path, config: ChainConfig) -> R
                 .collect::<Result<_, _>>()?
         }
     };
-    Processor::new(&capture, config).process(&mut samples);
+    Ok((samples, spec))
+}
+
+fn render(capture: &Path, input: &Path, output: &Path) -> Result<()> {
+    let mut processor = Processor::new(&load(capture)?)?;
+    let (mut samples, spec) = read_wav(input)?;
+    processor.process(&mut samples);
 
     let out_spec = hound::WavSpec {
         bits_per_sample: 32,
@@ -137,5 +118,65 @@ fn render(capture: &Path, input: &Path, output: &Path, config: ChainConfig) -> R
         .with_context(|| format!("create {}", output.display()))?;
     samples.iter().try_for_each(|&s| writer.write_sample(s))?;
     writer.finalize()?;
+    Ok(())
+}
+
+/// The overlapping parts of `reference[n + lag]` and `estimate[n]`.
+fn overlap<'a>(reference: &'a [f32], estimate: &'a [f32], lag: isize) -> (&'a [f32], &'a [f32]) {
+    let (r, e) = if lag >= 0 {
+        (
+            &reference[lag.unsigned_abs().min(reference.len())..],
+            estimate,
+        )
+    } else {
+        (
+            reference,
+            &estimate[lag.unsigned_abs().min(estimate.len())..],
+        )
+    };
+    let n = r.len().min(e.len());
+    (&r[..n], &e[..n])
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum()
+}
+
+/// Pick the lag with the largest absolute correlation over the first 10 s, then
+/// report the error-to-signal ratio as is and with the least-squares gain, which
+/// also absorbs a polarity flip.
+fn compare(reference: &Path, estimate: &Path, max_lag: usize) -> Result<()> {
+    let (reference, _) = read_wav(reference)?;
+    let (estimate, _) = read_wav(estimate)?;
+    let window = 10 * SAMPLE_RATE as usize;
+    let max_lag = max_lag as isize;
+    let correlation = |lag| {
+        let (r, e) = overlap(&reference, &estimate, lag);
+        let (r, e) = (&r[..r.len().min(window)], &e[..e.len().min(window)]);
+        dot(r, e) / (dot(r, r) * dot(e, e)).sqrt()
+    };
+    let (lag, corr) = (-max_lag..=max_lag)
+        .map(|lag| (lag, correlation(lag)))
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .context("no lag to search")?;
+
+    let (r, e) = overlap(&reference, &estimate, lag);
+    let signal = dot(r, r);
+    let esr = |gain: f64| {
+        r.iter()
+            .zip(e)
+            .map(|(&x, &y)| (f64::from(x) - gain * f64::from(y)).powi(2))
+            .sum::<f64>()
+            / signal
+    };
+    let gain = dot(r, e) / dot(e, e);
+    println!("lag            {lag:+} samples (estimate is late when negative)");
+    println!("correlation    {corr:+.3}");
+    println!("ESR            {:.4}", esr(1.0));
+    println!("best gain      {gain:+.3}");
+    println!("ESR at gain    {:.4}", esr(gain));
     Ok(())
 }

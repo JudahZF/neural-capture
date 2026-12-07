@@ -1,0 +1,26 @@
+// captureProto.Capture, rebuilt from the FileDescriptorProto embedded in the stock
+// ZenUI binary (file offset 0x1209680). Names, numbers, labels and types are as in
+// the descriptor. Comments are ours; see format.md for what each claim rests on.
+syntax = "proto3";
+
+package captureProto;
+
+message Capture {
+  float sample_rate = 1;                     // 48000 in every capture seen
+  uint32 pre_filter_length = 2;              // 512
+  uint32 post_filter_length = 3;             // 2048
+  repeated float pre_filter_coefficients = 4;
+  repeated float post_filter_coefficients = 5;
+  float constant_pre_gain = 6;               // multiplies the network input
+  float constant_post_gain = 7;              // multiplies the network output
+  uint32 number_of_layers = 8;               // 3
+  repeated uint32 layer_sizes = 9;           // [1, 2, 2, 1]
+  repeated layerWeightsAndBiases weights_and_biases = 10;
+  float high_pass_frequency = 11;            // Hz; below 1 Hz the filter is off
+  float high_pass_bandwidth = 12;            // 1 / Q
+}
+
+message layerWeightsAndBiases {
+  repeated float weights = 1;                // output-major: weights[o * inputs + i]
+  repeated float biases = 2;
+}
